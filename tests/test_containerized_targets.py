@@ -19,6 +19,7 @@ class ContainerizedTargetsTest(unittest.TestCase):
         if bag.import_errors:
             raise RuntimeError(bag.import_errors)
         cls.dag = bag.dags["import_containerized_dag"]
+        cls.dag.validate()
         SerializedDAG.to_dict(cls.dag)
 
     def test_trigger_parameters(self):
@@ -27,12 +28,15 @@ class ContainerizedTargetsTest(unittest.TestCase):
 
     def test_one_workflow_for_every_target(self):
         backbone = ["verify_studies_exist", "verify_cluster_state", "pull_and_validate_study",
-                    "collect_valid_studies", "clone_live_database_into_standby", "import_into_standby_database",
-                    "create_derived_tables_in_standby_database", "transfer_deployment_color", "finalize_import_state"]
+                    "collect_valid_studies", "prepare_clickhouse_scaling", "clone_live_database_into_standby",
+                    "scale_clickhouse_up", "import_into_standby_database",
+                    "create_derived_tables_in_standby_database", "scale_clickhouse_down",
+                    "transfer_deployment_color", "finalize_import_state"]
         self.assertEqual(set(self.dag.task_ids), set(backbone) | {"report_failure"})
         for parent, child in zip(backbone, backbone[1:]):
             self.assertIn(parent, self.dag.get_task(child).upstream_task_ids)
-        self.assertEqual(self.dag.get_task("report_failure").upstream_task_ids, set(backbone))
+        self.assertEqual(self.dag.get_task("report_failure").upstream_task_ids,
+                         set(backbone) - {"prepare_clickhouse_scaling", "scale_clickhouse_up"})
 
     def test_worker_mounts_are_selected_for_each_target(self):
         import json
@@ -51,6 +55,7 @@ class ContainerizedTargetsTest(unittest.TestCase):
                         scheduled, PodGenerator.deserialize_model_dict(profile)).spec
                     long_database_task = task.task_id in {
                         "clone_live_database_into_standby",
+                        "scale_clickhouse_up",
                         "import_into_standby_database",
                         "create_derived_tables_in_standby_database",
                     }
