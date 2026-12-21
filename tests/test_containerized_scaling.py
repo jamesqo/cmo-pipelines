@@ -36,6 +36,36 @@ class ScalingTests(unittest.TestCase):
         self.config = scaling_config()
         self.scaler = runpy.run_path(str(Path(__file__).resolve().parents[1] / "import-scripts/scale_clickhouse_service.py"))
 
+    def test_partial_or_unstable_replicas_delay_import_readiness(self):
+        # GIVEN incomplete responses, a connection error, and a replaced replica
+        responses = [replicas("a"), replicas(), replicas("a", "a"),
+                     replicas("a", "b", memory_gb=32), requests.ConnectionError(),
+                     replicas("a", "b"), replicas("a", "c"), replicas("a", "c"), replicas("a", "c")]
+        args = SimpleNamespace(database="public", large=True, small=False, max_wait_seconds=900)
+
+        # WHEN scaling waits for readiness
+        with patch("requests.patch"), patch("requests.get", side_effect=responses) as query, patch("time.sleep"):
+            self.scaler["scale_service"](self.config, args)
+
+        # THEN readiness requires three polls of the same complete replica set
+        self.assertEqual(query.call_count, len(responses))
+
+    def test_retiring_host_resets_readiness_even_after_two_successful_polls(self):
+        # GIVEN both new replicas answer before a caller reports a retiring host's failure
+        for large, size in [(True, 48), (False, 32)]:
+            with self.subTest(large=large):
+                memory = replicas("a", "b", memory_gb=size)
+                args = SimpleNamespace(database="public", large=large, small=not large, max_wait_seconds=900)
+                check = Mock(side_effect=[True, True, False, True, True, True])
+
+                # WHEN the caller verifies each complete memory reading
+                with patch("requests.patch") as resize, patch("requests.get", return_value=memory), patch("time.sleep"):
+                    self.scaler["scale_service"](self.config, args, check_cluster=check)
+
+                # THEN it waits for three fresh successes without repeating the resize
+                self.assertEqual(check.call_count, 6)
+                resize.assert_called_once()
+
     def test_incomplete_memory_response_never_counts_as_ready(self):
         # GIVEN two rows followed by a ClickHouse error in the saved memory query
         response = replicas("a", "b")
