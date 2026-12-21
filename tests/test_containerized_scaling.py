@@ -3,11 +3,14 @@
 import json
 from pathlib import Path
 import runpy
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 import requests
+
+from dags import containerized_scaling as scaling
 
 
 def scaling_config():
@@ -33,8 +36,36 @@ def replicas(*hosts, memory_gb=48):
 
 class ScalingTests(unittest.TestCase):
     def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.config_path = Path(temporary.name) / "scaling.json"
         self.config = scaling_config()
-        self.scaler = runpy.run_path(str(Path(__file__).resolve().parents[1] / "import-scripts/scale_clickhouse_service.py"))
+        self.config_path.write_text(json.dumps(self.config))
+        config_patch = patch.object(scaling, "CONFIG", self.config_path)
+        config_patch.start()
+        self.addCleanup(config_patch.stop)
+        self.scaler = runpy.run_path(str(scaling.SCALER))
+
+    def test_missing_target_mapping_fails_before_any_api_call(self):
+        # GIVEN a legacy config without the preview target
+        del self.config["database_to_clickhouse_service_map"]["public_v7"]
+        self.config_path.write_text(json.dumps(self.config))
+
+        # WHEN / THEN preview preparation fails rather than resizing Public
+        with patch("requests.patch") as update, self.assertRaisesRegex(RuntimeError, "public_v7 is not defined"):
+            scaling.prepare_scaling("public_v7")
+        update.assert_not_called()
+
+    def test_changed_configuration_cannot_redirect_cleanup(self):
+        # GIVEN scale-up was prepared for one service
+        plan = scaling.prepare_scaling("public")
+        self.config["clickhouse_service_to_id_map"]["public"] = "different-service"
+        self.config_path.write_text(json.dumps(self.config))
+
+        # WHEN / THEN cleanup refuses to modify the replacement service
+        with patch("requests.patch") as update, self.assertRaisesRegex(RuntimeError, "configuration changed"):
+            scaling.scale(plan, large=False)
+        update.assert_not_called()
 
     def test_partial_or_unstable_replicas_delay_import_readiness(self):
         # GIVEN incomplete responses, a connection error, and a replaced replica
@@ -90,6 +121,14 @@ class ScalingTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "not ready within 20s"):
                 self.scaler["scale_service"](self.config, args)
         update.assert_called_once()
+
+    def test_validation_or_transfer_only_runs_do_not_need_scaling(self):
+        # GIVEN both heavy stages are disabled
+        params = {"skip_tasks": sorted(scaling.HEAVY_TASKS)}
+
+        # WHEN / THEN validation or traffic transfer does not require resizing
+        self.assertFalse(scaling.scaling_needed(params))
+        self.assertTrue(scaling.scaling_needed({"skip_tasks": ["import_into_standby_database"]}))
 
 
 if __name__ == "__main__":
