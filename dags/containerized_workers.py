@@ -130,6 +130,13 @@ def executor_config(role, do_not_disrupt=False):
     public, preview = profiles[role]
     specs = {name: PodGenerator.serialize_pod(config["pod_override"])
              for name, config in (("public", public), ("public_v7", preview))}
+    if role == "import":
+        # Core enables TCP keepalives on ClickHouse sockets. Send the first probe
+        # before a quiet DELETE can hit the network's observed ~350s idle limit.
+        for profile in specs.values():
+            profile["spec"]["securityContext"].setdefault("sysctls", []).append(
+                {"name": "net.ipv4.tcp_keepalive_time", "value": "60"}
+            )
     annotations = {"cbioportal.org/import-worker-profiles": json.dumps(specs)}
     # The scheduler hook copies profile spec only, so this has to be set here.
     if do_not_disrupt:

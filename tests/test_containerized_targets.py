@@ -38,6 +38,28 @@ class ContainerizedTargetsTest(unittest.TestCase):
         self.assertEqual(self.dag.get_task("report_failure").upstream_task_ids,
                          set(backbone) - {"prepare_clickhouse_scaling", "scale_clickhouse_up"})
 
+    def test_only_import_workers_start_tcp_keepalives_after_one_minute(self):
+        import json
+        from airflow.providers.cncf.kubernetes.pod_generator import PodGenerator
+
+        # GIVEN each task's Public and Public v7 worker profiles
+        for task in self.dag.tasks:
+            pod = task.executor_config["pod_override"]
+            profiles = json.loads(pod.metadata.annotations["cbioportal.org/import-worker-profiles"])
+            for name, profile in profiles.items():
+                with self.subTest(task=task.task_id, profile=name):
+                    # WHEN the scheduler applies the profile
+                    worker = PodGenerator.reconcile_pods(pod, PodGenerator.deserialize_model_dict(profile))
+
+                    # THEN only the workers running the importer get the early probe timer
+                    context = worker.spec.security_context
+                    self.assertEqual(context.fs_group, 1000)
+                    settings = {s.name: s.value for s in context.sysctls or []}
+                    expected = "60" if task.task_id in {
+                        "import_into_standby_database", "create_derived_tables_in_standby_database"
+                    } else None
+                    self.assertEqual(settings.get("net.ipv4.tcp_keepalive_time"), expected)
+
     def test_worker_mounts_are_selected_for_each_target(self):
         import json
         from airflow.providers.cncf.kubernetes.pod_generator import PodGenerator
